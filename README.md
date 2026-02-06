@@ -1,26 +1,25 @@
-# Sub-millisecond Accurate Multiple Video Synchronization Using Camera Flashes
+# 亚毫秒级精确的多视频同步（使用相机闪光灯）
 
-A python module for offline synchronization of multiple videos using flashes present in the footage. The module synchronizes arbitrary number of video sequences when there are present abrupt lighting changes that affect majority of pixels (e.g. flashes). The video sequences do not require overlapping fields of view.
+一个用于离线同步多个视频的 Python 模块，通过视频中的闪光灯进行同步。该模块可以同步任意数量的视频序列，只要视频中存在影响大部分像素的突然光照变化（例如闪光灯）。视频序列不需要重叠的视野。
 
-Sequences acquired using rolling shutter image sensors (vast majority of CMOS image sensors) can be synchronized up to sub-millisecond accuracy.
+使用卷帘快门图像传感器（绝大多数 CMOS 图像传感器）采集的序列可以实现亚毫秒级的同步精度。
 
-Outputs:
+输出：
 
-- sub-frame synchronized time for a frame, row pair (for rolling shutter)
-- synchronized video sequences (frames with minimal temporal distances from all input sequences)
+- 针对帧和行对的子帧同步时间（用于卷帘快门）
+- 同步后的视频序列（所有输入序列中时间距离最小的帧）
 
-For details, sample synchronized videos and published paper see [project page](http://cmp.felk.cvut.cz/~smidm/rolling-shutter-camera-synchronization-with-sub-millisecond-accuracy.html).
+详细信息、同步视频样本和已发表论文请参见[项目页面](http://cmp.felk.cvut.cz/~smidm/rolling-shutter-camera-synchronization-with-sub-millisecond-accuracy.html)。
 
-## Installation
+## 安装
 
 ```
 pip install git+https://github.com/smidm/flashvideosynchronization.git
 ```
 
-## Download Sample Videos
+## 下载示例视频
 
-Three videos with duration ~60 seconds containing multiple camera flashes. Started manually. One camera was
-recording upside down. 
+三个时长约 60 秒的视频，包含多个相机闪光灯。手动启动录制。其中一个相机倒置录制。
 
 ```
 curl -LO http://cmp.felk.cvut.cz/~smidm/download/sample_data.zip
@@ -28,16 +27,16 @@ unzip sample_data.zip
 rm sample_data.zip
 ```
 
-size: ~200 MB
+大小：约 200 MB
 
-## CLI
+## 命令行工具
 
-Command line tool for video synchronization. Features: 
+用于视频同步的命令行工具。功能：
 
-- show detected flashes
-- write a preview video montage of synchronized videos
-- write synchronized videos 
-- show video files time offsets and other synchronization model parameters 
+- 显示检测到的闪光灯
+- 写入同步视频的预览蒙太奇
+- 写入同步后的视频
+- 显示视频文件的时间偏移和其他同步模型参数
 
 ```
 usage: synchronizevideo [-h] [--write-preview WRITE_PREVIEW]
@@ -45,23 +44,23 @@ usage: synchronizevideo [-h] [--write-preview WRITE_PREVIEW]
                         [--show-flashes] [--model-json] [--model-yaml]
                         files [files ...]
 
-Synchronize multiple video files containing camera flashes.
+同步包含相机闪光灯的多个视频文件。
 
-positional arguments:
-  files                 input video files
+位置参数：
+  files                 输入视频文件
 
-optional arguments:
-  -h, --help            show this help message and exit
+可选参数：
+  -h, --help            显示此帮助信息并退出
   --write-preview WRITE_PREVIEW
-                        write synchronized preview montage
+                        写入同步预览蒙太奇
   --out-synchronized-dir OUT_SYNCHRONIZED_DIR
-                        write input files synchronized to a directory
-  --show-flashes        show a chart with detected flashes
-  --model-json          print synchronization model in json
-  --model-yaml          print synchronization model in yaml
+                        将同步后的输入文件写入目录
+  --show-flashes        显示检测到的闪光灯图表
+  --model-json          以 json 格式打印同步模型
+  --model-yaml          以 yaml 格式打印同步模型
 ```
 
-Examples:
+示例：
 
 ```
 $ synchronizevideo --show-flashes sample_data/*
@@ -74,7 +73,7 @@ sample_data/2.mp4: time offset -10.68 s, sensor clock drift 0.9997, time per sen
 sample_data/3.mp4: time offset -4.98 s, sensor clock drift 1.0002, time per sensor row 0.036 ms
 ```
 
-![detected flashes in input video files](assets/detected_flashes.png)
+![输入视频文件中检测到的闪光灯](assets/detected_flashes.png)
 
 ```
 $ synchronizevideo --write-preview montage.mp4 sample_data/*
@@ -91,7 +90,7 @@ sample_data/3.mp4: time offset -4.98 s, sensor clock drift 1.0002, time per sens
 100%|█████████████████████████████████████████████████████████████████████████████████| 576/576 [00:15<00:00, 36.92it/s]
 ```
 
-![frame from synchronized preview](assets/montage.jpg)
+![同步预览的帧](assets/montage.jpg)
 
 ## API
 
@@ -100,11 +99,11 @@ import matplotlib.pylab as plt
 import imagesource
 from flashvideosynchronization import FlashVideoSynchronization
 
-# example 3 camera synchronization
+# 示例：3 个相机同步
 cameras = [1, 2, 3]
 filenames = {cam: 'sample_data/%d.mp4' % cam for cam in cameras}
 
-# load video files and extract frame timestamps
+# 加载视频文件并提取帧时间戳
 sources = {cam: imagesource.TimedVideoSource(filenames[cam])
            for cam in cameras}
 for source in sources.values():
@@ -113,23 +112,23 @@ for source in sources.values():
 sync = FlashVideoSynchronization()
 sync.detect_flash_events(filenames)
 
-# manually set rough offset by matching an event
+# 通过匹配事件手动设置粗略偏移
 sync.show_events()
 matching_events = {1: 0, 2: 0, 3: 0}
 offsets = {cam: sync.events[cam][matching_events[cam]]['frame_time'] for cam in cameras}
-sync.show_events(offsets)  # now the events should appear aligned
+sync.show_events(offsets)  # 现在事件应该对齐显示
 
-# synchronize cameras: find parameters transformations that map camera time to reference camera time
+# 同步相机：找到将相机时间映射到参考相机时间的参数转换
 sync.synchronize(cameras, offsets, base_cam=1)
 print(sync)
 
-# get sub-frame sychronized time for camera 1, frame 10 and row 100
+# 获取相机 1、第 10 帧、第 100 行的子帧同步时间
 print(sync.get_time(cam=1, frame_time=sources[1].timestamps_ms[10], row=100))
 
-# get frame synchronized image sources
+# 获取帧同步的图像源
 sources_sync = sync.get_synchronized_image_sources(sources, master=1, dropped=False)
 
-# show synchronized frames
+# 显示同步后的帧
 frame = 10
 for cam in cameras:
     plt.figure()
@@ -138,17 +137,16 @@ for cam in cameras:
 plt.show()
 ```
 
-For more see [sample.py](sample.py).
+更多信息请参见 [sample.py](sample.py)。
 
-The computationally demanding functions `FlashVideoSynchronization.detect_flash_events()` and `extract_features()` are cached using [joblib](https://pythonhosted.org/joblib/). Until the inputs change, they are computed only once. The cache is stored in `./joblib` directory.
+计算密集型函数 `FlashVideoSynchronization.detect_flash_events()` 和 `extract_features()` 使用 [joblib](https://pythonhosted.org/joblib/) 进行缓存。在输入不变的情况下，它们只计算一次。缓存存储在 `./joblib` 目录中。
 
-For more examples see: https://github.com/smidm/flashvideosynchronization-notebook.
+更多示例请参见：https://github.com/smidm/flashvideosynchronization-notebook。
 
-## Your Video Sequences
+## 您的视频序列
 
-I would like to evaluate the software on more multi-view video sequences with abrupt lighting changes. If you can provide your data, please contact me at http://cmp.felk.cvut.cz/~smidm/.
+我希望在更多具有突然光照变化的多视角视频序列上评估该软件。如果您可以提供数据，请通过 http://cmp.felk.cvut.cz/~smidm/ 联系我。
 
-## Cite
+## 引用
 
-M. Šmíd and J. Matas, “Rolling Shutter Camera Synchronization with Sub-millisecond Accuracy,” in VISAPP - 12th International Conference on Computer Vision Theory and Applications, 2017.
-
+M. Šmíd and J. Matas, "Rolling Shutter Camera Synchronization with Sub-millisecond Accuracy," in VISAPP - 12th International Conference on Computer Vision Theory and Applications, 2017.
