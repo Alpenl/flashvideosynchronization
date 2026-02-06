@@ -820,4 +820,119 @@ class FlashVideoSynchronization(object):
     def from_json(self, s):
         data = json.loads(s)
         self.base_cam = data["base_cam"]
-        self.model = {int(k): v for k, v in data["model"].items()}
+
+
+def main():
+    """Command line interface for video synchronization."""
+    import os
+    import argparse
+    import cv2
+    from tqdm import tqdm
+    import matplotlib.pylab as plt
+    import imagesource
+    from montage import Montage
+
+    parser = argparse.ArgumentParser(
+        description="Synchronize multiple video files containing camera flashes."
+    )
+    parser.add_argument("files", nargs="+", type=str, help="input video files")
+    parser.add_argument(
+        "--write-preview", type=str, help="write synchronized preview montage"
+    )
+    parser.add_argument(
+        "--out-synchronized-dir",
+        type=str,
+        help="write input files synchronized to a directory",
+    )
+    parser.add_argument(
+        "--show-flashes", action="store_true", help="show a chart with detected flashes"
+    )
+    parser.add_argument(
+        "--model-json", action="store_true", help="print synchronization model in json"
+    )
+    parser.add_argument(
+        "--model-yaml", action="store_true", help="print synchronization model in yaml"
+    )
+    args = parser.parse_args()
+    n_inputs = len(args.files)
+    if n_inputs < 2:
+        parser.error("provide at least two input video files")
+
+    filenames = {i: filename for i, filename in enumerate(args.files)}
+
+    # detect flash events
+    sync = FlashVideoSynchronization()
+    sync.detect_flash_events(filenames)
+
+    matching_events = {cam: 0 for cam in range(n_inputs)}
+    offsets = {
+        cam: sync.events[cam][matching_events[cam]]["frame_time"] for cam in range(n_inputs)
+    }
+
+    if args.show_flashes:
+        # shows only positive edges
+        sync.show_events(title="before alignment")
+        sync.show_events(offsets, title="after alignment")
+        plt.show()
+
+    sync.synchronize(offsets.keys(), offsets, base_cam=0)
+    model_description = sync.model_description()
+    for cam in range(n_inputs):
+        print("{}: {}".format(filenames[cam], model_description[cam]))
+
+    if args.model_json:
+        print(sync.to_json())
+
+    if args.model_yaml:
+        print(sync.to_yaml())
+
+    # load video files and extract frame timestamps
+    sources = {}
+    for cam, filename in filenames.items():
+        sources[cam] = imagesource.TimedVideoSource(filename)
+        sources[cam].extract_timestamps()
+
+    # get frame synchronized image sources
+    sources_sync = sync.get_synchronized_image_sources(
+        sources, master=0, dropped=False
+    )
+
+    if args.write_preview:
+        for source in sources_sync.values():
+            source.rewind()
+            source.source.color_conversion_from_bgr = None
+
+        frame_size = (1920, 1080)
+        montage = Montage(frame_size, (2, 2))
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        video_writer = cv2.VideoWriter(
+            args.write_preview, cv2.CAP_FFMPEG, fourcc, sources[0].fps(), frame_size
+        )
+        for _ in tqdm(range(len(sources_sync[0].frame_lookup_table))):
+            imgs = [source.get_next_image() for source in sources_sync.values()]
+            out_img = montage.montage(imgs)
+            video_writer.write(out_img)
+        video_writer.release()
+
+    if args.out_synchronized_dir:
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        for source in sources_sync.values():
+            source.rewind()
+            source.source.color_conversion_from_bgr = None
+        for cam in tqdm(sources_sync):
+            img_width_height = sources[cam].get_next_image().shape[:2][::-1]
+
+            video_writer = cv2.VideoWriter(
+                os.path.join(args.out_synchronized_dir, os.path.basename(filenames[cam])),
+                cv2.CAP_FFMPEG,
+                fourcc,
+                sources[0].fps(),
+                img_width_height,
+            )
+            for _ in tqdm(range(len(sources_sync[cam].frame_lookup_table))):
+                video_writer.write(sources_sync[cam].get_next_image())
+            video_writer.release()
+
+
+if __name__ == "__main__":
+    main()

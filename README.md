@@ -13,7 +13,27 @@
 
 ## 安装
 
+### 使用 uv（推荐）
+
+[uv](https://github.com/astral-sh/uv) 是一个快速的 Python 包管理器，可以自动管理虚拟环境。
+
+```bash
+# 克隆仓库
+git clone https://github.com/smidm/flashvideosynchronization.git
+cd flashvideosynchronization
+
+# 使用 uv 安装依赖并创建虚拟环境
+uv sync
+
+# 激活虚拟环境
+source .venv/bin/activate  # Linux/macOS
+# 或
+.venv\Scripts\activate  # Windows
 ```
+
+### 使用 pip（传统方式）
+
+```bash
 pip install git+https://github.com/smidm/flashvideosynchronization.git
 ```
 
