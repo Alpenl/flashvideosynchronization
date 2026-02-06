@@ -56,6 +56,146 @@ def extract_features_from_source(source, frame_start=0, frame_end=-1):
     return np.array(features, dtype=np.uint8).T
 
 
+def _hsv_hue_mask(h, hue_ranges):
+    """
+    Build a mask selecting hue values in one or more inclusive ranges.
+
+    OpenCV HSV hue is in [0, 179].
+    """
+    if not hue_ranges:
+        return np.ones_like(h, dtype=bool)
+    mask = np.zeros_like(h, dtype=bool)
+    for h_min, h_max in hue_ranges:
+        mask |= (h >= h_min) & (h <= h_max)
+    return mask
+
+
+def laser_mask_from_bgr(
+    img_bgr,
+    laser_color="green",
+    hsv_s_min=80,
+    hsv_v_min=230,
+):
+    """
+    Detect likely laser pixels using an HSV threshold.
+
+    This is intentionally conservative: it prefers missing weak laser pixels over
+    picking up non-laser highlights.
+    """
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    h = hsv[:, :, 0]
+    s = hsv[:, :, 1]
+    v = hsv[:, :, 2]
+
+    laser_color = (laser_color or "green").lower()
+    if laser_color == "green":
+        hue_ranges = [(40, 90)]
+    elif laser_color == "red":
+        hue_ranges = [(0, 10), (170, 179)]
+    elif laser_color == "auto":
+        # Keep only bright, saturated pixels. This can pick up LEDs; tune thresholds if needed.
+        hue_ranges = None
+    else:
+        raise ValueError(f"Unsupported laser_color={laser_color!r}. Use green/red/auto.")
+
+    hue_mask = _hsv_hue_mask(h, hue_ranges)
+    return hue_mask & (s >= hsv_s_min) & (v >= hsv_v_min)
+
+
+@memory.cache
+def extract_laser_features(filename, frame_start=0, frame_end=-1, config=None):
+    image_source = imagesource.VideoSource(filename)
+    return extract_laser_features_from_source(image_source, frame_start, frame_end, config)
+
+
+def extract_laser_features_from_source(source, frame_start=0, frame_end=-1, config=None):
+    """
+    Build a rolling-shutter-friendly per-row feature image from a laser pulse.
+
+    Unlike the flash implementation (median luminance), laser pulses may affect
+    only a small part of the image. We therefore count bright (optionally color-
+    constrained) pixels in each row and scale the fraction to [0, 255].
+
+    The resulting array has shape [height_px, n_frames] and dtype uint8.
+    """
+    if not config:
+        config = {
+            "laser_color": "green",  # green/red/auto
+            "hsv_s_min": 80,
+            "hsv_v_min": 230,
+            "fraction_scale": 255.0,
+        }
+
+    # We want raw BGR frames for HSV thresholding.
+    source.color_conversion_from_bgr = None
+    features = []
+
+    if frame_end == -1:
+        if not math.isinf(source.frame_count):
+            frame_end = int(source.frame_count)
+            frame_range = range(frame_start, frame_end)
+        else:
+            frame_end = frame_start  # for logging
+            frame_range = itertools.count(start=frame_start)
+    else:
+        frame_range = range(frame_start, frame_end)
+
+    source.seek(frame_start)
+    for _, _frame in enumerate(tqdm(frame_range)):
+        try:
+            img = source.get_next_image()
+        except IOError:
+            break
+
+        mask = laser_mask_from_bgr(
+            img,
+            laser_color=config.get("laser_color", "green"),
+            hsv_s_min=int(config.get("hsv_s_min", 80)),
+            hsv_v_min=int(config.get("hsv_v_min", 230)),
+        )
+        row_counts = mask.sum(axis=1).astype(np.float32)
+        width = float(mask.shape[1])
+        scaled = np.clip(row_counts / width * float(config.get("fraction_scale", 255.0)), 0, 255)
+        features.append(scaled.astype(np.uint8))
+
+    return np.array(features, dtype=np.uint8).T
+
+
+@memory.cache
+def detect_laser_events_in_video(filename, config=None):
+    """
+    Detect rolling-shutter events caused by short laser pulses.
+
+    The output event schema matches detect_events_in_video() so the same
+    synchronization model can be reused.
+    """
+    if not config:
+        config = {
+            "hidden_scanlines": 0,
+            "diff_max_peak_thresh": 10,
+            "ramp_detection_thresh": 2,
+            "laser_feature": {
+                "laser_color": "green",
+                "hsv_s_min": 80,
+                "hsv_v_min": 230,
+                "fraction_scale": 255.0,
+            },
+        }
+
+    features = extract_laser_features(filename, config=config.get("laser_feature"))
+    source = imagesource.TimedVideoSource(filename)
+    source.extract_timestamps()
+    events = detect_events(
+        features,
+        source.timestamps_ms,
+        config.get("hidden_scanlines", 0),
+        config.get("diff_max_peak_thresh", 10),
+        config.get("ramp_detection_thresh", 2),
+        ramp_fn=_ramp_detection_contiguous,
+    )
+    return events
+
+
 def ramp_detection(profile, ramp_detection_thresh=4):
     max_pos = np.argmax(profile)
     try:
@@ -69,13 +209,39 @@ def ramp_detection(profile, ramp_detection_thresh=4):
     return start, end
 
 
+def _ramp_detection_contiguous(profile, ramp_detection_thresh=4):
+    """
+    Return the contiguous above-threshold run around the maximum.
+
+    This is more tolerant to step-like profiles, which are more common when the
+    signal is sparse (e.g. laser pixels instead of a full-frame flash).
+    """
+    max_pos = int(np.argmax(profile))
+    if profile[max_pos] <= ramp_detection_thresh:
+        return np.nan, np.nan
+
+    start = max_pos
+    while start > 0 and profile[start - 1] > ramp_detection_thresh:
+        start -= 1
+
+    end = max_pos
+    while end + 1 < len(profile) and profile[end + 1] > ramp_detection_thresh:
+        end += 1
+
+    # Keep dtype consistent with ramp_detection() (float + nan).
+    return float(start), float(end)
+
+
 def detect_events(
     features2d,
     timestamps,
     hidden_scanlines=0,
     diff_max_peak_thresh=20,
     ramp_detection_thresh=4,
+    ramp_fn=None,
 ):
+    if ramp_fn is None:
+        ramp_fn = ramp_detection
     diff = np.diff(features2d.astype(float), axis=1)
     height_px = features2d.shape[0]
     diff_max = np.max(diff, axis=0)
@@ -83,7 +249,7 @@ def detect_events(
     events = []
     for frame in idx:
         profile = diff[:, frame - 1]
-        start, end = ramp_detection(profile, ramp_detection_thresh)
+        start, end = ramp_fn(profile, ramp_detection_thresh)
         if not np.isnan(start):
             events.append((frame, start, timestamps[frame], True))
         else:
@@ -822,6 +988,50 @@ class FlashVideoSynchronization(object):
         self.base_cam = data["base_cam"]
 
 
+class LaserVideoSynchronization(FlashVideoSynchronization):
+    """
+    Experimental: synchronize videos using short laser pulses instead of flashes.
+
+    Notes:
+    - This works best when the laser pulse creates a noticeable flare / bloom that
+      affects many columns (so each row contains some laser pixels).
+    - A tiny laser dot on a textured surface may be too sparse to form a stable
+      rolling-shutter ramp; in that case event detection will be unreliable.
+    """
+
+    def __init__(
+        self,
+        laser_color="green",
+        hsv_s_min=80,
+        hsv_v_min=230,
+        diff_max_peak_thresh=10,
+        ramp_detection_thresh=2,
+    ):
+        super().__init__()
+        self.laser_color = laser_color
+        self.hsv_s_min = hsv_s_min
+        self.hsv_v_min = hsv_v_min
+        self.DIFFMAX_PEAK_THRESH = diff_max_peak_thresh
+        self.RAMP_DETECTION_DIFF = ramp_detection_thresh
+
+    def detect_laser_events(self, filenames):
+        config = {
+            "hidden_scanlines": 0,
+            "diff_max_peak_thresh": self.DIFFMAX_PEAK_THRESH,
+            "ramp_detection_thresh": self.RAMP_DETECTION_DIFF,
+            "laser_feature": {
+                "laser_color": self.laser_color,
+                "hsv_s_min": self.hsv_s_min,
+                "hsv_v_min": self.hsv_v_min,
+                "fraction_scale": 255.0,
+            },
+        }
+        self.events = {
+            cam: detect_laser_events_in_video(filename, config)
+            for cam, filename in filenames.items()
+        }
+
+
 def main():
     """Command line interface for video synchronization."""
     import os
@@ -833,9 +1043,45 @@ def main():
     from montage import Montage
 
     parser = argparse.ArgumentParser(
-        description="Synchronize multiple video files containing camera flashes."
+        description="Synchronize multiple video files using rolling-shutter events (flash or laser)."
     )
     parser.add_argument("files", nargs="+", type=str, help="input video files")
+    parser.add_argument(
+        "--marker",
+        choices=["flash", "laser"],
+        default="flash",
+        help="event marker to use for synchronization (default: flash)",
+    )
+    parser.add_argument(
+        "--laser-color",
+        choices=["green", "red", "auto"],
+        default="green",
+        help="laser color to detect when --marker laser is used (default: green)",
+    )
+    parser.add_argument(
+        "--laser-s-min",
+        type=int,
+        default=80,
+        help="minimum HSV saturation for laser detection (0-255)",
+    )
+    parser.add_argument(
+        "--laser-v-min",
+        type=int,
+        default=230,
+        help="minimum HSV value for laser detection (0-255)",
+    )
+    parser.add_argument(
+        "--laser-diff-peak-thresh",
+        type=int,
+        default=10,
+        help="event detection threshold on max(frame_diff) when --marker laser is used",
+    )
+    parser.add_argument(
+        "--laser-ramp-thresh",
+        type=int,
+        default=2,
+        help="event detection threshold inside the per-row diff profile when --marker laser is used",
+    )
     parser.add_argument(
         "--write-preview", type=str, help="write synchronized preview montage"
     )
@@ -845,7 +1091,14 @@ def main():
         help="write input files synchronized to a directory",
     )
     parser.add_argument(
-        "--show-flashes", action="store_true", help="show a chart with detected flashes"
+        "--show-events", action="store_true", help="show a chart with detected events"
+    )
+    # Backwards-compatible alias.
+    parser.add_argument(
+        "--show-flashes",
+        dest="show_events",
+        action="store_true",
+        help="alias for --show-events",
     )
     parser.add_argument(
         "--model-json", action="store_true", help="print synchronization model in json"
@@ -860,19 +1113,31 @@ def main():
 
     filenames = {i: filename for i, filename in enumerate(args.files)}
 
-    # detect flash events
-    sync = FlashVideoSynchronization()
-    sync.detect_flash_events(filenames)
+    # detect events
+    if args.marker == "flash":
+        sync = FlashVideoSynchronization()
+        sync.detect_flash_events(filenames)
+    elif args.marker == "laser":
+        sync = LaserVideoSynchronization(
+            laser_color=args.laser_color,
+            hsv_s_min=args.laser_s_min,
+            hsv_v_min=args.laser_v_min,
+            diff_max_peak_thresh=args.laser_diff_peak_thresh,
+            ramp_detection_thresh=args.laser_ramp_thresh,
+        )
+        sync.detect_laser_events(filenames)
+    else:
+        raise ValueError(f"Unsupported marker {args.marker!r}")
 
     matching_events = {cam: 0 for cam in range(n_inputs)}
     offsets = {
         cam: sync.events[cam][matching_events[cam]]["frame_time"] for cam in range(n_inputs)
     }
 
-    if args.show_flashes:
+    if args.show_events:
         # shows only positive edges
-        sync.show_events(title="before alignment")
-        sync.show_events(offsets, title="after alignment")
+        sync.show_events(title=f"before alignment ({args.marker})")
+        sync.show_events(offsets, title=f"after alignment ({args.marker})")
         plt.show()
 
     sync.synchronize(offsets.keys(), offsets, base_cam=0)
