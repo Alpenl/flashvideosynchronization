@@ -1154,12 +1154,67 @@ class LaserVideoSynchronization(FlashVideoSynchronization):
                 "time_per_row": 0.0,
             }
 
+    @staticmethod
+    def _estimate_frame_interval_ms(timestamps_ms):
+        """
+        Estimate per-frame interval from a timestamp array.
+
+        Uses the median of positive diffs to be robust to occasional dropped/duplicated frames.
+        """
+        if timestamps_ms is None:
+            return float("nan")
+        d = np.diff(np.asarray(timestamps_ms, dtype=float))
+        d = d[np.isfinite(d) & (d > 0)]
+        if len(d) == 0:
+            return float("nan")
+        return float(np.median(d))
+
+    def synchronize_by_frame_marker_linear(
+        self, cameras, offsets, timestamps_ms, base_cam=None
+    ):
+        """
+        Frame-level synchronization using a single marker frame per camera, plus a drift estimate.
+
+        Why:
+        - With only one marker (laser dot appearance), shift-only alignment can drift over time if
+          the videos' timebases differ slightly (different FPS / clock rates).
+        - We estimate a simple linear drift factor from each video's frame timestamps.
+
+        Model:
+          global_time = frame_time_ms * drift + shift
+        with time_per_row fixed to 0 for all cameras.
+
+        :param cameras: iterable of camera ids
+        :param offsets: dict {cam: marker_frame_time_ms_in_cam_timebase}
+        :param timestamps_ms: dict {cam: np.array([...])} (same timebase as offsets)
+        :param base_cam: reference cam id
+        """
+        if base_cam is None:
+            base_cam = min(cameras)
+
+        t_base = float(offsets[base_cam])
+        dt_base = self._estimate_frame_interval_ms(timestamps_ms.get(base_cam))
+
+        self.base_cam = base_cam
+        self.model = {base_cam: {"time_per_row": 0.0}}
+
+        for cam in set(cameras) - {base_cam}:
+            dt_cam = self._estimate_frame_interval_ms(timestamps_ms.get(cam))
+            drift = 1.0
+            if np.isfinite(dt_base) and np.isfinite(dt_cam) and dt_base > 0 and dt_cam > 0:
+                drift = float(dt_base / dt_cam)
+
+            # Align marker times: offsets[cam] * drift + shift == offsets[base_cam]
+            shift = t_base - float(offsets[cam]) * drift
+            self.model[cam] = {"drift": drift, "shift": shift, "time_per_row": 0.0}
+
 
 def main():
     """Command line interface for video synchronization."""
     import os
     import argparse
     import cv2
+    import shutil
     from tqdm import tqdm
     import matplotlib.pylab as plt
     import imagesource
@@ -1201,9 +1256,10 @@ def main():
     )
     parser.add_argument(
         "--laser-sync-model",
-        choices=["frame", "rolling"],
-        default="frame",
-        help="laser synchronization model: frame aligns by marker frame only; rolling fits row timing too",
+        choices=["frame", "linear", "rolling"],
+        default="linear",
+        help="laser synchronization model: frame aligns by marker frame only; "
+        "linear also estimates drift from timestamps; rolling fits row timing too",
     )
     parser.add_argument(
         "--laser-s-min",
@@ -1228,6 +1284,11 @@ def main():
         type=int,
         default=10,
         help="event detection threshold inside the per-row diff profile when --marker laser is used",
+    )
+    parser.add_argument(
+        "--clear-cache",
+        action="store_true",
+        help="delete ./joblib cache before processing (useful if inputs changed but filenames stayed the same)",
     )
     parser.add_argument(
         "--write-preview", type=str, help="write synchronized preview montage"
@@ -1260,10 +1321,14 @@ def main():
 
     filenames = {i: filename for i, filename in enumerate(args.files)}
 
-    # detect events
+    if args.clear_cache:
+        cache_dir = os.path.join(os.getcwd(), "joblib")
+        if os.path.isdir(cache_dir):
+            shutil.rmtree(cache_dir)
+
+    # Construct synchronizer (event detection may be skipped for laser frame/linear).
     if args.marker == "flash":
         sync = FlashVideoSynchronization()
-        sync.detect_flash_events(filenames)
     elif args.marker == "laser":
         sync = LaserVideoSynchronization(
             laser_color=args.laser_color,
@@ -1275,45 +1340,105 @@ def main():
             diff_max_peak_thresh=args.laser_diff_peak_thresh,
             ramp_detection_thresh=args.laser_ramp_thresh,
         )
-        sync.detect_laser_events(filenames)
     else:
         raise ValueError(f"Unsupported marker {args.marker!r}")
 
-    # Use a detected marker appearance from each camera as a rough offset.
-    matching_events = {}
-    for cam in range(n_inputs):
-        ev = sync.events[cam]
-        if len(ev) == 0:
-            raise RuntimeError(
-                f"No events detected for input {cam}: {filenames[cam]}. "
-                "Try adjusting laser thresholds or verify the marker is visible."
-            )
+    need_events = (args.marker == "flash") or (
+        args.marker == "laser"
+        and (args.laser_sync_model == "rolling" or args.show_events)
+    )
+    if need_events:
+        if args.marker == "flash":
+            sync.detect_flash_events(filenames)
+        else:
+            sync.detect_laser_events(filenames)
 
-        if args.marker == "laser":
-            laser_feature_cfg = {
-                "laser_color": args.laser_color,
-                "mask_method": args.laser_mask_method,
-                "dominance_min": args.laser_dominance_min,
-                "dominance_delta": args.laser_dominance_delta,
-                "hsv_s_min": args.laser_s_min,
-                "hsv_v_min": args.laser_v_min,
-            }
+    def _validate_timestamps(source, filename):
+        ts = source.timestamps_ms
+        if ts is None or len(ts) < 2:
+            raise RuntimeError(f"Failed to extract timestamps for {filename!r} (ffprobe output missing frames).")
+        # ffprobe output count should be close to cv2 frame_count; a huge mismatch is usually stale joblib cache.
+        if source.frame_count is not None and not math.isinf(source.frame_count):
+            fc = int(round(float(source.frame_count)))
+            if fc > 0:
+                ratio = float(len(ts)) / float(fc)
+                if ratio < 0.5:
+                    raise RuntimeError(
+                        f"Timestamps look truncated for {filename!r}: len(timestamps)={len(ts)} vs frame_count={fc}. "
+                        "This is usually caused by stale ./joblib cache. Remove ./joblib or pass --clear-cache."
+                    )
+                if ratio < 0.9:
+                    logging.warning(
+                        "timestamps count mismatch for %s: len(timestamps)=%d vs frame_count=%d (ratio=%.3f)",
+                        filename,
+                        len(ts),
+                        fc,
+                        ratio,
+                    )
+
+    # Load video files and extract frame timestamps (needed for synchronization & output).
+    sources = {}
+    for cam, filename in filenames.items():
+        sources[cam] = imagesource.TimedVideoSource(filename)
+        sources[cam].extract_timestamps()
+        _validate_timestamps(sources[cam], filename)
+
+    # Compute laser marker frame indices once (for all laser sync models).
+    laser_marker_frames = None
+    if args.marker == "laser":
+        laser_feature_cfg = {
+            "laser_color": args.laser_color,
+            "mask_method": args.laser_mask_method,
+            "dominance_min": args.laser_dominance_min,
+            "dominance_delta": args.laser_dominance_delta,
+            "hsv_s_min": args.laser_s_min,
+            "hsv_v_min": args.laser_v_min,
+        }
+        laser_marker_frames = {}
+        for cam in range(n_inputs):
             feats = extract_laser_features(filenames[cam], config=laser_feature_cfg)
             total = feats.sum(axis=0)
             if len(total) < 2:
                 frame_on = 0
             else:
                 frame_on = int(np.argmax(np.diff(total))) + 1
+            laser_marker_frames[cam] = frame_on
 
-            idxs = np.nonzero((ev["frame"] == frame_on) & (ev["positive"]))[0]
-            if len(idxs) == 0:
+    # Use a detected marker appearance from each camera as a rough offset.
+    offsets = {}
+    if args.marker == "laser" and args.laser_sync_model in {"frame", "linear"}:
+        # Frame marker: use the timestamp of the detected marker frame.
+        for cam in range(n_inputs):
+            frame_on = int(laser_marker_frames[cam])
+            ts = sources[cam].timestamps_ms
+            if frame_on >= len(ts):
+                frame_on = max(0, len(ts) - 1)
+            offsets[cam] = float(ts[frame_on])
+    else:
+        # Event marker (flash), or rolling-shutter laser model.
+        matching_events = {}
+        for cam in range(n_inputs):
+            ev = sync.events[cam]
+            if len(ev) == 0:
+                raise RuntimeError(
+                    f"No events detected for input {cam}: {filenames[cam]}. "
+                    "Try adjusting thresholds or verify the marker is visible."
+                )
+
+            if args.marker == "laser":
+                frame_on = int(laser_marker_frames[cam])
+                idxs = np.nonzero((ev["frame"] == frame_on) & (ev["positive"]))[0]
+                if len(idxs) == 0:
+                    idxs = np.nonzero(ev["positive"])[0]
+            else:
                 idxs = np.nonzero(ev["positive"])[0]
-        else:
-            idxs = np.nonzero(ev["positive"])[0]
 
-        matching_events[cam] = int(idxs[0]) if len(idxs) else 0
+            matching_events[cam] = int(idxs[0]) if len(idxs) else 0
 
-    offsets = {cam: sync.events[cam][matching_events[cam]]["frame_time"] for cam in range(n_inputs)}
+        offsets = {
+            cam: sync.events[cam][matching_events[cam]]["frame_time"]
+            for cam in range(n_inputs)
+        }
 
     if args.show_events:
         # shows only positive edges
@@ -1321,8 +1446,18 @@ def main():
         sync.show_events(offsets, title=f"after alignment ({args.marker})")
         plt.show()
 
-    if args.marker == "laser" and args.laser_sync_model == "frame":
-        sync.synchronize_by_frame_marker(offsets.keys(), offsets, base_cam=0)
+    if args.marker == "laser":
+        if args.laser_sync_model == "frame":
+            sync.synchronize_by_frame_marker(offsets.keys(), offsets, base_cam=0)
+        elif args.laser_sync_model == "linear":
+            sync.synchronize_by_frame_marker_linear(
+                offsets.keys(),
+                offsets,
+                {cam: sources[cam].timestamps_ms for cam in sources},
+                base_cam=0,
+            )
+        else:
+            sync.synchronize(offsets.keys(), offsets, base_cam=0)
     else:
         sync.synchronize(offsets.keys(), offsets, base_cam=0)
     model_description = sync.model_description()
@@ -1334,12 +1469,6 @@ def main():
 
     if args.model_yaml:
         print(sync.to_yaml())
-
-    # load video files and extract frame timestamps
-    sources = {}
-    for cam, filename in filenames.items():
-        sources[cam] = imagesource.TimedVideoSource(filename)
-        sources[cam].extract_timestamps()
 
     # get frame synchronized image sources
     sources_sync = sync.get_synchronized_image_sources(
@@ -1364,6 +1493,7 @@ def main():
         video_writer.release()
 
     if args.out_synchronized_dir:
+        os.makedirs(args.out_synchronized_dir, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         for source in sources_sync.values():
             source.rewind()
