@@ -49,7 +49,7 @@ class TestLaserMask(unittest.TestCase):
 
 
 class TestLaserFeatureExtraction(unittest.TestCase):
-    def test_row_fraction_scaling(self):
+    def test_row_count_feature(self):
         h, w = 6, 8
         img_off = np.zeros((h, w, 3), dtype=np.uint8)
 
@@ -64,19 +64,18 @@ class TestLaserFeatureExtraction(unittest.TestCase):
             frame_end=2,
             config={
                 "laser_color": "green",
-                "hsv_s_min": 80,
-                "hsv_v_min": 230,
-                "fraction_scale": 255.0,
+                "mask_method": "dominance",
+                "dominance_min": 160,
+                "dominance_delta": 60,
             },
         )
 
         self.assertEqual(feats.shape, (h, 2))
         self.assertTrue(np.all(feats[:, 0] == 0))
-        self.assertTrue(np.all(feats[2:5, 1] == 255))
+        self.assertTrue(np.all(feats[2:5, 1] == w))
         self.assertTrue(np.all(feats[:2, 1] == 0))
         self.assertTrue(np.all(feats[5:, 1] == 0))
 
 
 if __name__ == "__main__":
     unittest.main()
-

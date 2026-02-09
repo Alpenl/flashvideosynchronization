@@ -70,19 +70,13 @@ def _hsv_hue_mask(h, hue_ranges):
     return mask
 
 
-def laser_mask_from_bgr(
-    img_bgr,
+def laser_mask_from_hsv(
+    hsv,
     laser_color="green",
-    hsv_s_min=80,
-    hsv_v_min=230,
+    hsv_s_min=60,
+    hsv_v_min=140,
 ):
-    """
-    Detect likely laser pixels using an HSV threshold.
-
-    This is intentionally conservative: it prefers missing weak laser pixels over
-    picking up non-laser highlights.
-    """
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    """Same as laser_mask_from_bgr(), but accepts an HSV image directly."""
     h = hsv[:, :, 0]
     s = hsv[:, :, 1]
     v = hsv[:, :, 2]
@@ -91,15 +85,64 @@ def laser_mask_from_bgr(
     if laser_color == "green":
         hue_ranges = [(40, 90)]
     elif laser_color == "red":
-        hue_ranges = [(0, 10), (170, 179)]
+        # Phone cameras often render a red laser spot as orange-ish red, so keep a wider
+        # low-hue band in addition to the wrap-around high-hue band.
+        hue_ranges = [(0, 30), (160, 179)]
     elif laser_color == "auto":
-        # Keep only bright, saturated pixels. This can pick up LEDs; tune thresholds if needed.
         hue_ranges = None
     else:
         raise ValueError(f"Unsupported laser_color={laser_color!r}. Use green/red/auto.")
 
     hue_mask = _hsv_hue_mask(h, hue_ranges)
     return hue_mask & (s >= hsv_s_min) & (v >= hsv_v_min)
+
+
+def laser_mask_from_bgr(
+    img_bgr,
+    laser_color="green",
+    hsv_s_min=60,
+    hsv_v_min=140,
+):
+    """
+    Detect likely laser pixels using an HSV threshold.
+
+    This is intentionally conservative: it prefers missing weak laser pixels over
+    picking up non-laser highlights.
+    """
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    return laser_mask_from_hsv(
+        hsv,
+        laser_color=laser_color,
+        hsv_s_min=hsv_s_min,
+        hsv_v_min=hsv_v_min,
+    )
+
+
+def laser_mask_dominance_from_bgr(
+    img_bgr,
+    laser_color="green",
+    channel_min=160,
+    dominance_delta=60,
+):
+    """
+    Detect laser pixels by strong single-channel dominance in BGR space.
+
+    This is often more robust than HSV hue for phone videos where a red laser
+    may shift towards orange and the hue becomes unstable.
+    """
+    b = img_bgr[:, :, 0].astype(np.int16)
+    g = img_bgr[:, :, 1].astype(np.int16)
+    r = img_bgr[:, :, 2].astype(np.int16)
+
+    laser_color = (laser_color or "green").lower()
+    if laser_color == "red":
+        return (r >= channel_min) & (r >= g + dominance_delta) & (r >= b + dominance_delta)
+    if laser_color == "green":
+        return (g >= channel_min) & (g >= r + dominance_delta) & (g >= b + dominance_delta)
+    if laser_color == "auto":
+        # No single-channel constraint.
+        return np.ones(img_bgr.shape[:2], dtype=bool)
+    raise ValueError(f"Unsupported laser_color={laser_color!r}. Use green/red/auto.")
 
 
 @memory.cache
@@ -112,18 +155,23 @@ def extract_laser_features_from_source(source, frame_start=0, frame_end=-1, conf
     """
     Build a rolling-shutter-friendly per-row feature image from a laser pulse.
 
-    Unlike the flash implementation (median luminance), laser pulses may affect
-    only a small part of the image. We therefore count bright (optionally color-
-    constrained) pixels in each row and scale the fraction to [0, 255].
+    Unlike the flash implementation (median luminance), a laser dot can be
+    sparse. For robust event detection we compute, for each frame and sensor
+    row, a simple "how much laser is present" feature.
 
-    The resulting array has shape [height_px, n_frames] and dtype uint8.
+    Default feature (mask_method=dominance):
+      - per-row count of pixels where the laser color channel strongly dominates
+
+    The resulting array has shape [height_px, n_frames] and dtype float32.
     """
     if not config:
         config = {
             "laser_color": "green",  # green/red/auto
-            "hsv_s_min": 80,
-            "hsv_v_min": 230,
-            "fraction_scale": 255.0,
+            "mask_method": "dominance",  # dominance/hsv/hsv+dominance
+            "dominance_min": 160,
+            "dominance_delta": 60,
+            "hsv_s_min": 60,
+            "hsv_v_min": 140,
         }
 
     # We want raw BGR frames for HSV thresholding.
@@ -147,18 +195,48 @@ def extract_laser_features_from_source(source, frame_start=0, frame_end=-1, conf
         except IOError:
             break
 
-        mask = laser_mask_from_bgr(
-            img,
-            laser_color=config.get("laser_color", "green"),
-            hsv_s_min=int(config.get("hsv_s_min", 80)),
-            hsv_v_min=int(config.get("hsv_v_min", 230)),
-        )
-        row_counts = mask.sum(axis=1).astype(np.float32)
-        width = float(mask.shape[1])
-        scaled = np.clip(row_counts / width * float(config.get("fraction_scale", 255.0)), 0, 255)
-        features.append(scaled.astype(np.uint8))
+        laser_color = config.get("laser_color", "green")
+        mask_method = (config.get("mask_method", "dominance") or "dominance").lower()
 
-    return np.array(features, dtype=np.uint8).T
+        if mask_method == "dominance":
+            mask = laser_mask_dominance_from_bgr(
+                img,
+                laser_color=laser_color,
+                channel_min=int(config.get("dominance_min", 160)),
+                dominance_delta=int(config.get("dominance_delta", 60)),
+            )
+        elif mask_method == "hsv":
+            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+            mask = laser_mask_from_hsv(
+                hsv,
+                laser_color=laser_color,
+                hsv_s_min=int(config.get("hsv_s_min", 60)),
+                hsv_v_min=int(config.get("hsv_v_min", 140)),
+            )
+        elif mask_method in {"hsv+dominance", "dominance+hsv"}:
+            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+            mask_hsv = laser_mask_from_hsv(
+                hsv,
+                laser_color=laser_color,
+                hsv_s_min=int(config.get("hsv_s_min", 60)),
+                hsv_v_min=int(config.get("hsv_v_min", 140)),
+            )
+            mask_dom = laser_mask_dominance_from_bgr(
+                img,
+                laser_color=laser_color,
+                channel_min=int(config.get("dominance_min", 160)),
+                dominance_delta=int(config.get("dominance_delta", 60)),
+            )
+            mask = mask_hsv & mask_dom
+        else:
+            raise ValueError(
+                f"Unsupported mask_method={mask_method!r}. Use dominance/hsv/hsv+dominance."
+            )
+
+        row_counts = mask.sum(axis=1).astype(np.float32)
+        features.append(row_counts)
+
+    return np.array(features, dtype=np.float32).T
 
 
 @memory.cache
@@ -172,13 +250,16 @@ def detect_laser_events_in_video(filename, config=None):
     if not config:
         config = {
             "hidden_scanlines": 0,
-            "diff_max_peak_thresh": 10,
-            "ramp_detection_thresh": 2,
+            "diff_max_peak_thresh": 20,
+            "ramp_detection_thresh": 10,
+            "detect_negative": True,
             "laser_feature": {
                 "laser_color": "green",
-                "hsv_s_min": 80,
-                "hsv_v_min": 230,
-                "fraction_scale": 255.0,
+                "mask_method": "dominance",
+                "dominance_min": 160,
+                "dominance_delta": 60,
+                "hsv_s_min": 60,
+                "hsv_v_min": 140,
             },
         }
 
@@ -189,9 +270,10 @@ def detect_laser_events_in_video(filename, config=None):
         features,
         source.timestamps_ms,
         config.get("hidden_scanlines", 0),
-        config.get("diff_max_peak_thresh", 10),
-        config.get("ramp_detection_thresh", 2),
+        config.get("diff_max_peak_thresh", 20),
+        config.get("ramp_detection_thresh", 10),
         ramp_fn=_ramp_detection_contiguous,
+        detect_negative=bool(config.get("detect_negative", False)),
     )
     return events
 
@@ -239,16 +321,25 @@ def detect_events(
     diff_max_peak_thresh=20,
     ramp_detection_thresh=4,
     ramp_fn=None,
+    detect_negative=False,
 ):
     if ramp_fn is None:
         ramp_fn = ramp_detection
     diff = np.diff(features2d.astype(float), axis=1)
     height_px = features2d.shape[0]
     diff_max = np.max(diff, axis=0)
-    idx = np.nonzero(diff_max > diff_max_peak_thresh)[0] + 1
+    idx_pos = np.nonzero(diff_max > diff_max_peak_thresh)[0] + 1
+
+    candidates = [(int(frame), 1) for frame in idx_pos]
+    if detect_negative:
+        diff_min = np.min(diff, axis=0)
+        idx_neg = np.nonzero(diff_min < -diff_max_peak_thresh)[0] + 1
+        candidates.extend((int(frame), -1) for frame in idx_neg)
+
+    candidates.sort(key=lambda x: x[0])
     events = []
-    for frame in idx:
-        profile = diff[:, frame - 1]
+    for frame, temporal_sign in candidates:
+        profile = diff[:, frame - 1] if temporal_sign > 0 else -diff[:, frame - 1]
         start, end = ramp_fn(profile, ramp_detection_thresh)
         if not np.isnan(start):
             events.append((frame, start, timestamps[frame], True))
@@ -1002,34 +1093,66 @@ class LaserVideoSynchronization(FlashVideoSynchronization):
     def __init__(
         self,
         laser_color="green",
-        hsv_s_min=80,
-        hsv_v_min=230,
-        diff_max_peak_thresh=10,
-        ramp_detection_thresh=2,
+        mask_method="dominance",
+        dominance_min=160,
+        dominance_delta=60,
+        hsv_s_min=60,
+        hsv_v_min=140,
+        diff_max_peak_thresh=20,
+        ramp_detection_thresh=10,
+        detect_negative=True,
     ):
         super().__init__()
         self.laser_color = laser_color
+        self.mask_method = mask_method
+        self.dominance_min = dominance_min
+        self.dominance_delta = dominance_delta
         self.hsv_s_min = hsv_s_min
         self.hsv_v_min = hsv_v_min
         self.DIFFMAX_PEAK_THRESH = diff_max_peak_thresh
         self.RAMP_DETECTION_DIFF = ramp_detection_thresh
+        self.detect_negative = detect_negative
 
     def detect_laser_events(self, filenames):
         config = {
             "hidden_scanlines": 0,
             "diff_max_peak_thresh": self.DIFFMAX_PEAK_THRESH,
             "ramp_detection_thresh": self.RAMP_DETECTION_DIFF,
+            "detect_negative": bool(self.detect_negative),
             "laser_feature": {
                 "laser_color": self.laser_color,
+                "mask_method": self.mask_method,
+                "dominance_min": self.dominance_min,
+                "dominance_delta": self.dominance_delta,
                 "hsv_s_min": self.hsv_s_min,
                 "hsv_v_min": self.hsv_v_min,
-                "fraction_scale": 255.0,
             },
         }
         self.events = {
             cam: detect_laser_events_in_video(filename, config)
             for cam, filename in filenames.items()
         }
+
+    def synchronize_by_frame_marker(self, cameras, offsets, base_cam=None):
+        """
+        Frame-level synchronization using a single marker frame per camera.
+
+        This deliberately ignores rolling-shutter row timing. It is appropriate
+        for a small laser dot that does NOT illuminate most pixels in each row
+        (in that case, row positions mainly encode dot location, not scan time).
+        """
+        if base_cam is None:
+            base_cam = min(cameras)
+
+        t_base = float(offsets[base_cam])
+        self.base_cam = base_cam
+        self.model = {base_cam: {"time_per_row": 0.0}}
+        for cam in set(cameras) - {base_cam}:
+            self.model[cam] = {
+                "drift": 1.0,
+                "shift": t_base - float(offsets[cam]),
+                "time_per_row": 0.0,
+            }
 
 
 def main():
@@ -1059,27 +1182,51 @@ def main():
         help="laser color to detect when --marker laser is used (default: green)",
     )
     parser.add_argument(
+        "--laser-mask-method",
+        choices=["dominance", "hsv", "hsv+dominance"],
+        default="dominance",
+        help="laser pixel mask method (default: dominance)",
+    )
+    parser.add_argument(
+        "--laser-dominance-min",
+        type=int,
+        default=160,
+        help="minimum value of dominant color channel for dominance mask (0-255)",
+    )
+    parser.add_argument(
+        "--laser-dominance-delta",
+        type=int,
+        default=60,
+        help="dominance margin over other channels for dominance mask (0-255)",
+    )
+    parser.add_argument(
+        "--laser-sync-model",
+        choices=["frame", "rolling"],
+        default="frame",
+        help="laser synchronization model: frame aligns by marker frame only; rolling fits row timing too",
+    )
+    parser.add_argument(
         "--laser-s-min",
         type=int,
-        default=80,
+        default=60,
         help="minimum HSV saturation for laser detection (0-255)",
     )
     parser.add_argument(
         "--laser-v-min",
         type=int,
-        default=230,
+        default=140,
         help="minimum HSV value for laser detection (0-255)",
     )
     parser.add_argument(
         "--laser-diff-peak-thresh",
         type=int,
-        default=10,
+        default=20,
         help="event detection threshold on max(frame_diff) when --marker laser is used",
     )
     parser.add_argument(
         "--laser-ramp-thresh",
         type=int,
-        default=2,
+        default=10,
         help="event detection threshold inside the per-row diff profile when --marker laser is used",
     )
     parser.add_argument(
@@ -1120,6 +1267,9 @@ def main():
     elif args.marker == "laser":
         sync = LaserVideoSynchronization(
             laser_color=args.laser_color,
+            mask_method=args.laser_mask_method,
+            dominance_min=args.laser_dominance_min,
+            dominance_delta=args.laser_dominance_delta,
             hsv_s_min=args.laser_s_min,
             hsv_v_min=args.laser_v_min,
             diff_max_peak_thresh=args.laser_diff_peak_thresh,
@@ -1129,10 +1279,41 @@ def main():
     else:
         raise ValueError(f"Unsupported marker {args.marker!r}")
 
-    matching_events = {cam: 0 for cam in range(n_inputs)}
-    offsets = {
-        cam: sync.events[cam][matching_events[cam]]["frame_time"] for cam in range(n_inputs)
-    }
+    # Use a detected marker appearance from each camera as a rough offset.
+    matching_events = {}
+    for cam in range(n_inputs):
+        ev = sync.events[cam]
+        if len(ev) == 0:
+            raise RuntimeError(
+                f"No events detected for input {cam}: {filenames[cam]}. "
+                "Try adjusting laser thresholds or verify the marker is visible."
+            )
+
+        if args.marker == "laser":
+            laser_feature_cfg = {
+                "laser_color": args.laser_color,
+                "mask_method": args.laser_mask_method,
+                "dominance_min": args.laser_dominance_min,
+                "dominance_delta": args.laser_dominance_delta,
+                "hsv_s_min": args.laser_s_min,
+                "hsv_v_min": args.laser_v_min,
+            }
+            feats = extract_laser_features(filenames[cam], config=laser_feature_cfg)
+            total = feats.sum(axis=0)
+            if len(total) < 2:
+                frame_on = 0
+            else:
+                frame_on = int(np.argmax(np.diff(total))) + 1
+
+            idxs = np.nonzero((ev["frame"] == frame_on) & (ev["positive"]))[0]
+            if len(idxs) == 0:
+                idxs = np.nonzero(ev["positive"])[0]
+        else:
+            idxs = np.nonzero(ev["positive"])[0]
+
+        matching_events[cam] = int(idxs[0]) if len(idxs) else 0
+
+    offsets = {cam: sync.events[cam][matching_events[cam]]["frame_time"] for cam in range(n_inputs)}
 
     if args.show_events:
         # shows only positive edges
@@ -1140,7 +1321,10 @@ def main():
         sync.show_events(offsets, title=f"after alignment ({args.marker})")
         plt.show()
 
-    sync.synchronize(offsets.keys(), offsets, base_cam=0)
+    if args.marker == "laser" and args.laser_sync_model == "frame":
+        sync.synchronize_by_frame_marker(offsets.keys(), offsets, base_cam=0)
+    else:
+        sync.synchronize(offsets.keys(), offsets, base_cam=0)
     model_description = sync.model_description()
     for cam in range(n_inputs):
         print("{}: {}".format(filenames[cam], model_description[cam]))
