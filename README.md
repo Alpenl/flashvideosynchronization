@@ -116,18 +116,20 @@ sample_data/3.mp4: time offset -4.98 s, sensor clock drift 1.0002, time per sens
 
 本分支增加了一个实验性的 **激光笔脉冲** 事件检测模式：`--marker laser`。
 
-它仍然依赖卷帘快门的“行时间”模型，因此拍摄时需要让激光脉冲在画面中形成足够明显的亮区（例如对准镜头产生耀斑/过曝，或打在漫反射面上形成大面积高亮），这样在同一帧内会出现可检测的“亮区扫描线区间”，从而估计子帧级时间。
+默认使用 **帧级同步**（`--laser-sync-model frame`，默认值）：只根据“红点出现的那一帧”对齐，不依赖卷帘快门行时间模型，适用于激光笔在画面中是一个**小红点**的场景。
+
+如果你的激光脉冲会在画面中形成较大面积高亮（例如对准镜头产生耀斑/过曝，或打在漫反射面上形成大片高亮），可以尝试 **卷帘快门模型**（`--laser-sync-model rolling`）来估计子帧级时间。
 
 建议：
 
 - 录制时产生多次短脉冲（例如点按激光开关 5 次以上），以提高落在帧内部（而非跨帧边界）的事件数量。
-- 如果检测不到事件或误检很多，可调 `--laser-color/--laser-s-min/--laser-v-min`（不同相机自动曝光/白平衡差异较大）。
+- 如果检测不到事件或误检很多，可调 `--laser-mask-method`（默认 `dominance`）以及 `--laser-dominance-min/--laser-dominance-delta`；使用 `hsv` 时再调 `--laser-s-min/--laser-v-min`。
 - 也可以进一步调 `--laser-diff-peak-thresh/--laser-ramp-thresh` 来适配不同场景下事件强度。
 
 示例：
 
 ```
-synchronizevideo --marker laser --laser-color green --show-events sample_data/*
+synchronizevideo --marker laser --laser-color red --out-synchronized-dir out_dir sample_data/*
 ```
 
 ## API
