@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Stitch three videos from a directory into a single labeled montage video.
+将目录中的三路视频拼接成一个带标签的拼接预览视频。
 
-Default input directory is the project's synchronized output:
+默认输入目录是项目的同步输出目录之一（示例路径）：
   /home/alpen/DEV/flashvideosynchronization/data/output/1
 
-This tool is intentionally simple and uses OpenCV only (no audio).
+这个工具刻意保持简单：只用 OpenCV（不处理音频）。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 
-DEFAULT_INPUT_DIR = "/home/alpen/DEV/flashvideosynchronization/data/output/1"
+DEFAULT_INPUT_DIR = "/home/alpen/DEV/flashvideosynchronization/data/output/3"
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ def _read_video_info(path: str) -> _VideoInfo:
     if width <= 0 or height <= 0:
         raise RuntimeError(f"Invalid video size for {path}: {width}x{height}")
     if fps <= 0:
-        # Some containers report 0; fall back to 30.
+        # 部分容器会报 0，这里兜底用 30fps
         fps = 30.0
 
     return _VideoInfo(
@@ -78,7 +78,7 @@ def _resize_to_height(img: np.ndarray, target_h: int) -> np.ndarray:
 
 
 def _put_label(img: np.ndarray, label: str, pad: int = 10) -> np.ndarray:
-    # Draw a readable white label with a black outline.
+    # 画一个“白字 + 黑边”的标签，保证可读性
     out = img
     h, w = out.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -108,9 +108,9 @@ def stitch_three_videos(
     pad_missing: bool = False,
 ) -> Tuple[str, int]:
     """
-    Stitch videos frame-by-frame into a single montage video.
+    逐帧拼接视频，输出一个 montage 预览视频。
 
-    Returns (output_path, n_frames_written).
+    返回 (output_path, n_frames_written)。
     """
     if len(video_paths) != 3:
         raise ValueError(f"Expected exactly 3 videos, got {len(video_paths)}: {video_paths}")
@@ -118,7 +118,7 @@ def stitch_three_videos(
     infos = [_read_video_info(p) for p in video_paths]
     fps = infos[0].fps
     for info in infos[1:]:
-        # If fps differs a lot, frame-by-frame stitching will drift.
+        # fps 差太多会导致逐帧拼接发生漂移
         if abs(info.fps - fps) > 0.5:
             raise RuntimeError(
                 "Input FPS mismatch is too large for frame-by-frame stitching: "
@@ -136,7 +136,7 @@ def stitch_three_videos(
             if not cap.isOpened():
                 raise RuntimeError(f"Failed to open video: {info.path}")
 
-        # Peek first frames to determine output size.
+        # 先读第一帧，用来确定输出视频尺寸
         first_frames = []
         for cap, info in zip(caps, infos):
             ok, frame = cap.read()
@@ -144,12 +144,12 @@ def stitch_three_videos(
                 raise RuntimeError(f"Failed to read first frame: {info.path}")
             first_frames.append(frame)
 
-        # Reset to start.
+        # 回到起点
         for cap in caps:
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
         resized_first = [_resize_to_height(f, target_height) for f in first_frames]
-        # Label on the resized copies so width/height reflect output.
+        # 在 resize 后的图上加标签，确保输出宽高与 writer 一致
         labeled_first = [
             _put_label(img.copy(), os.path.basename(p)) for img, p in zip(resized_first, video_paths)
         ]
@@ -186,7 +186,7 @@ def stitch_three_videos(
             resized = []
             for f, info in zip(frames, infos):
                 if f is None:
-                    # Placeholder panel.
+                    # 占位面板
                     resized.append(np.zeros((target_height, 1, 3), dtype=np.uint8))
                 else:
                     resized.append(_resize_to_height(f, target_height))
@@ -196,7 +196,7 @@ def stitch_three_videos(
             ]
             merged = _stack_frames(labeled, layout=layout)
 
-            # In case of odd rounding, pad/crop to writer size.
+            # 避免奇怪的四舍五入导致尺寸不一致：必要时补黑边/裁剪到 writer 尺寸
             mh, mw = merged.shape[:2]
             if (mw, mh) != (out_w, out_h):
                 canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
@@ -268,7 +268,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         ]
     else:
         video_paths = _iter_video_files(input_dir)
-        # Avoid self-including the output file if it lives in the same directory.
+        # 若输出文件在同一目录，避免把它也当成输入
         video_paths = [
             p for p in video_paths if os.path.abspath(p) != output_abs and os.path.basename(p) != "stitched.mp4"
         ]

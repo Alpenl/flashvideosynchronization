@@ -93,3 +93,5 @@ ENV/
 joblib/
 
 /data/
+
+/tmp

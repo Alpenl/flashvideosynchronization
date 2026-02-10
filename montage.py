@@ -4,7 +4,7 @@ import cv2
 
 class Montage(object):
     """
-    example:
+    示例：
 
     plt.figure()
     montage = Montage((2500, 1600), (2, 3))
@@ -16,11 +16,11 @@ class Montage(object):
 
     def __init__(self, montage_size, nm=None):
         """
-        Initialize image montage.
+        初始化 montage（拼图）对象。
 
-        :param montage_size: montage size in pixels (w, h)
+        :param montage_size: 拼图输出尺寸（像素），(w, h)
         :type montage_size: tuple
-        :param nm: number of images horizontally and vertically (n, m)
+        :param nm: 横向/纵向网格数量 (n, m)
         :type nm: tuple
         """
         self.montage_size = np.array(montage_size)
@@ -35,7 +35,7 @@ class Montage(object):
 
     def __adjust_image_size__(self, img_size):
         """
-        Compute a new size for an image to fit into the montage.
+        计算单张图片缩放后的尺寸，使其能放入拼图单元格中。
         """
         ratio = img_size[0] / float(img_size[1])
         sizes_ratio = self.cell_size.astype(float) / img_size
@@ -49,11 +49,11 @@ class Montage(object):
 
     def montage(self, images):
         """
-        Make a montage out of images.
+        将多张图片拼成 montage（拼图）。
 
-        :param images: list of images, max n*m
+        :param images: 图片列表，最多 n*m 张
         :type images: list of array-like images
-        :return: image montage
+        :return: 拼图图像
         :rtype: array-like
         """
         if not self.sizes:

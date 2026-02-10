@@ -9,7 +9,7 @@ class TestLaserLinearSync(unittest.TestCase):
     def test_drift_and_shift_from_timestamps(self):
         sync = LaserVideoSynchronization()
 
-        # Base camera has slightly longer frame interval than cam 1.
+        # 基准相机的帧间隔略长于 cam1（模拟轻微帧率/时钟差异）
         ts0 = np.arange(0, 300, dtype=float) * 33.333
         ts1 = np.arange(0, 300, dtype=float) * 33.383
 
@@ -26,4 +26,3 @@ class TestLaserLinearSync(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

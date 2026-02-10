@@ -11,6 +11,12 @@
 
 详细信息、同步视频样本和已发表论文请参见[项目页面](http://cmp.felk.cvut.cz/~smidm/rolling-shutter-camera-synchronization-with-sub-millisecond-accuracy.html)。
 
+## 中文文档
+
+本仓库的中文文档入口：
+
+- `docs/文档索引.md`
+
 ## 安装
 
 ### 使用 uv（推荐）
@@ -58,32 +64,33 @@ rm sample_data.zip
 - 写入同步后的视频
 - 显示视频文件的时间偏移和其他同步模型参数
 
-```
-usage: synchronizevideo [-h] [--write-preview WRITE_PREVIEW]
-                        [--out-synchronized-dir OUT_SYNCHRONIZED_DIR]
-                        [--show-flashes] [--model-json] [--model-yaml]
-                        files [files ...]
+建议直接运行 `--help` 查看完整参数：
 
-同步包含相机闪光灯的多个视频文件。
-
-位置参数：
-  files                 输入视频文件
-
-可选参数：
-  -h, --help            显示此帮助信息并退出
-  --write-preview WRITE_PREVIEW
-                        写入同步预览蒙太奇
-  --out-synchronized-dir OUT_SYNCHRONIZED_DIR
-                        将同步后的输入文件写入目录
-  --show-flashes        显示检测到的闪光灯图表
-  --model-json          以 json 格式打印同步模型
-  --model-yaml          以 yaml 格式打印同步模型
+```bash
+uv run synchronizevideo --help
 ```
 
 示例：
 
+### 推荐：使用屏幕红白跳变标记同步（screen）
+
+```bash
+uv run synchronizevideo \
+  --marker screen \
+  --out-synchronized-dir out \
+  video1.mp4 video2.mp4 video3.mp4
 ```
-$ synchronizevideo --show-flashes sample_data/*
+
+更推荐使用一键脚本（先规训为 30fps CFR，再同步，再可选拼接）：
+
+```bash
+bash tools/sync_tools.sh --marker screen
+```
+
+### 使用相机闪光灯事件同步（flash）
+
+```
+$ uv run synchronizevideo --marker flash --show-events sample_data/*
 
 [Memory]0.0s, 0.0min    : Loading detect_events_in_video...
 [Memory]0.0s, 0.0min    : Loading detect_events_in_video...
@@ -96,7 +103,7 @@ sample_data/3.mp4: time offset -4.98 s, sensor clock drift 1.0002, time per sens
 ![输入视频文件中检测到的闪光灯](assets/detected_flashes.png)
 
 ```
-$ synchronizevideo --write-preview montage.mp4 sample_data/*
+$ uv run synchronizevideo --marker flash --write-preview montage.mp4 sample_data/*
 
 [Memory]0.0s, 0.0min    : Loading detect_events_in_video...
 [Memory]0.0s, 0.0min    : Loading detect_events_in_video...
@@ -111,6 +118,20 @@ sample_data/3.mp4: time offset -4.98 s, sensor clock drift 1.0002, time per sens
 ```
 
 ![同步预览的帧](assets/montage.jpg)
+
+## 推荐：使用屏幕红白跳变标记同步（screen）
+
+当激光点难以稳定检测、或闪光事件不易获取时，建议使用 `--marker screen`：
+
+1) 用手机全屏播放仓库提供的标记视频：`data/vid/red_screen_multistep_sync_v1_30fps_1080x1920.mp4`  
+2) 多路相机同时录制包含该屏幕的视频  
+3) 使用 `--marker screen` 检测红/白边沿并同步
+
+该标记视频包含多次不等间隔的红/白跳变边沿，能显著降低“错配不同事件导致秒级不同步”的概率。
+
+详细说明见：
+
+- `docs/屏幕红白跳变标记同步.md`
 
 ## 实验性：使用激光笔同步
 

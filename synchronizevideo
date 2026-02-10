@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """
-Thin wrapper kept for backwards compatibility with setup.py "scripts".
+轻量包装器：用于兼容旧版 setup.py 的 "scripts" 入口。
 
-The canonical CLI entry point is flashvideosynchronization:main (see pyproject.toml).
+当前推荐的 CLI 入口是 flashvideosynchronization:main（见 pyproject.toml）。
 """
 
 from flashvideosynchronization import main
@@ -10,4 +10,3 @@ from flashvideosynchronization import main
 
 if __name__ == "__main__":
     main()
-
